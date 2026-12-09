@@ -50,15 +50,28 @@ class FakeImageManager:
     def get_driver_profile_image(self, profile):
         return self.assignments.get(profile)
 
+    def get_image_driver_profiles(self, image):
+        if image not in self.images:
+            raise FileNotFoundError(f"LINBO image not found: {image}")
+        return sorted(p for p, i in self.assignments.items() if i == image)
+
     def assign_driver_profile(self, profile, image):
         if image not in self.images:
-            raise ValueError(f"LINBO image not found: {image}")
+            raise FileNotFoundError(f"LINBO image not found: {image}")
         self.assignments[profile] = image
         return {"profile": profile, "image": image}
 
     def unassign_driver_profile(self, profile):
         self.assignments.pop(profile, None)
         return {"profile": profile, "image": None}
+
+
+def assert_fails_cleanly(result, message):
+    """The command printed the message and exited, without a traceback."""
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert message in result.output
 
 
 @pytest.fixture
@@ -163,6 +176,15 @@ def test_profiles_lists_match_and_image(runner, drivers):
         "dell-7010\tDell Inc.\tOptiPlex 7010\t-",
         "lenovo-l14g5\tLENOVO\t21L4\twin11",
     ]
+
+
+@pytest.mark.parametrize("command", ["profiles", "models"])
+def test_unreadable_profile_base_is_reported(runner, drivers, command):
+    drivers.base.write_text("")
+
+    result = runner.invoke(linbo_drivers.app, [command])
+
+    assert_fails_cleanly(result, "Driver profile base is not a real directory")
 
 
 class TestShow:
@@ -277,15 +299,23 @@ class TestCreate:
         assert result.exit_code == 1
         assert "r103-pc01: The hardware inventory has no DMI vendor and product." in result.output
 
-    def test_existing_profile_fails(self, runner, drivers):
+    def test_existing_profile_fails_before_asking(self, runner, drivers):
         drivers.create_profile("hp-840", "HP", "EliteBook 840")
 
         result = runner.invoke(
-            linbo_drivers.app, ["create", "hp-840", "--vendor", "HP", "--product", "840", "-y"]
+            linbo_drivers.app, ["create", "hp-840", "--vendor", "HP", "--product", "840"]
         )
 
-        assert result.exit_code == 1
-        assert "Driver profile already exists: hp-840" in result.output
+        assert_fails_cleanly(result, "Driver profile already exists: hp-840")
+        assert "Create this driver profile?" not in result.output
+
+    def test_invalid_name_fails_before_asking(self, runner, drivers):
+        result = runner.invoke(
+            linbo_drivers.app, ["create", "_hp", "--vendor", "HP", "--product", "840"]
+        )
+
+        assert_fails_cleanly(result, "Profile name must start with an alphanumeric character")
+        assert "Create this driver profile?" not in result.output
 
     def test_value_match_conf_cannot_hold_fails(self, runner, drivers):
         result = runner.invoke(
@@ -295,6 +325,19 @@ class TestCreate:
         assert result.exit_code == 1
         assert "product contains unsupported characters." in result.output
         assert drivers.get_profile("x") is None
+
+    def test_full_disk_is_reported(self, runner, drivers, monkeypatch):
+        def full_disk(*args):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(LinboDriverManager, "_write_profile_conf", staticmethod(full_disk))
+
+        result = runner.invoke(
+            linbo_drivers.app, ["create", "hp-840", "--vendor", "HP", "--product", "840", "-y"]
+        )
+
+        assert_fails_cleanly(result, "No space left on device")
+        assert drivers.get_profile("hp-840") is None
 
 
 # --- match / assign / unassign ----------------------------------------------------
@@ -319,6 +362,45 @@ def test_match_of_unknown_profile_fails(runner, drivers):
     assert "Driver profile not found: missing" in result.output
 
 
+class TestMatchOfAssignedProfile:
+
+    @pytest.fixture(autouse=True)
+    def assigned(self, drivers):
+        FakeInventoryManager.inventories = LENOVO_ROOM
+        drivers.create_profile("lenovo-l14g5", "LENOVO", "21L4S00P00")
+        FakeImageManager.assignments = {"lenovo-l14g5": "win11"}
+
+    def test_asks_with_the_clients_matching_before_and_after(self, runner, drivers):
+        result = runner.invoke(
+            linbo_drivers.app, ["match", "lenovo-l14g5", "--vendor", "LENOVO", "--product", "21L4"], input="y\n"
+        )
+
+        assert result.exit_code == 0
+        assert "Driver profile lenovo-l14g5 is assigned to image win11" in result.output
+        assert "Now: vendor = LENOVO, product = 21L4S00P00, matches 2 clients in the hardware inventory of default-school." in result.output
+        assert "New: vendor = LENOVO, product = 21L4, matches 3 clients." in result.output
+        assert drivers.get_profile("lenovo-l14g5")["matchConf"]["product"] == "21L4"
+
+    def test_declined_keeps_the_match(self, runner, drivers):
+        result = runner.invoke(
+            linbo_drivers.app, ["match", "lenovo-l14g5", "--vendor", "LENOVO", "--product", "21L4"], input="n\n"
+        )
+
+        assert result.exit_code == 1
+        assert isinstance(result.exception, SystemExit)
+        assert drivers.get_profile("lenovo-l14g5")["matchConf"]["product"] == "21L4S00P00"
+
+    def test_yes_skips_the_question(self, runner, drivers):
+        result = runner.invoke(
+            linbo_drivers.app, ["match", "lenovo-l14g5", "--vendor", "LENOVO", "--product", "21L4", "-y"]
+        )
+
+        assert result.exit_code == 0
+        assert "Change the match?" not in result.output
+        assert FakeInventoryManager.school is None
+        assert drivers.get_profile("lenovo-l14g5")["matchConf"]["product"] == "21L4"
+
+
 class TestAssign:
 
     def test_assigns_profile_to_image(self, runner, drivers):
@@ -328,26 +410,75 @@ class TestAssign:
         assert "Driver profile lenovo-l14g5 assigned to image win11." in result.output
         assert FakeImageManager.assignments == {"lenovo-l14g5": "win11"}
 
-    def test_reports_a_move_from_another_image(self, runner, drivers):
+    def test_asks_before_moving_from_another_image(self, runner, drivers):
         FakeImageManager.assignments = {"lenovo-l14g5": "win10"}
+
+        result = runner.invoke(linbo_drivers.app, ["assign", "lenovo-l14g5", "win11"], input="y\n")
+
+        assert result.exit_code == 0
+        assert "assigned to image win10; its clients lose these drivers at their next sync." in result.output
+        assert "Move it to image win11?" in result.output
+        assert "assigned to image win11 (moved from win10)." in result.output
+
+    def test_declined_move_keeps_the_assignment(self, runner, drivers):
+        FakeImageManager.assignments = {"lenovo-l14g5": "win10"}
+
+        result = runner.invoke(linbo_drivers.app, ["assign", "lenovo-l14g5", "win11"], input="n\n")
+
+        assert result.exit_code == 1
+        assert isinstance(result.exception, SystemExit)
+        assert FakeImageManager.assignments == {"lenovo-l14g5": "win10"}
+
+    def test_yes_moves_without_asking(self, runner, drivers):
+        FakeImageManager.assignments = {"lenovo-l14g5": "win10"}
+
+        result = runner.invoke(linbo_drivers.app, ["assign", "lenovo-l14g5", "win11", "--yes"])
+
+        assert result.exit_code == 0
+        assert "Move it" not in result.output
+        assert FakeImageManager.assignments == {"lenovo-l14g5": "win11"}
+
+    def test_assigning_the_same_image_again_does_not_ask(self, runner, drivers):
+        FakeImageManager.assignments = {"lenovo-l14g5": "win11"}
 
         result = runner.invoke(linbo_drivers.app, ["assign", "lenovo-l14g5", "win11"])
 
-        assert "assigned to image win11 (moved from win10)." in result.output
+        assert result.exit_code == 0
+        assert "Move it" not in result.output
 
-    def test_unknown_image_fails(self, runner, drivers):
+    def test_unknown_image_fails_before_asking(self, runner, drivers):
+        FakeImageManager.assignments = {"lenovo-l14g5": "win10"}
+
         result = runner.invoke(linbo_drivers.app, ["assign", "lenovo-l14g5", "win7"])
 
-        assert result.exit_code == 1
-        assert "LINBO image not found: win7" in result.output
+        assert_fails_cleanly(result, "LINBO image not found: win7")
+        assert "Move it" not in result.output
 
-    def test_unassign_names_the_previous_image(self, runner, drivers):
+    def test_unassign_asks_and_names_the_previous_image(self, runner, drivers):
         FakeImageManager.assignments = {"lenovo-l14g5": "win11"}
 
-        result = runner.invoke(linbo_drivers.app, ["unassign", "lenovo-l14g5"])
+        result = runner.invoke(linbo_drivers.app, ["unassign", "lenovo-l14g5"], input="y\n")
 
         assert result.exit_code == 0
+        assert "The clients of image win11 lose the drivers of lenovo-l14g5 at their next sync." in result.output
         assert "Driver profile lenovo-l14g5 removed from image win11." in result.output
+        assert FakeImageManager.assignments == {}
+
+    def test_declined_unassign_keeps_the_assignment(self, runner, drivers):
+        FakeImageManager.assignments = {"lenovo-l14g5": "win11"}
+
+        result = runner.invoke(linbo_drivers.app, ["unassign", "lenovo-l14g5"], input="n\n")
+
+        assert result.exit_code == 1
+        assert FakeImageManager.assignments == {"lenovo-l14g5": "win11"}
+
+    def test_unassign_with_yes_does_not_ask(self, runner, drivers):
+        FakeImageManager.assignments = {"lenovo-l14g5": "win11"}
+
+        result = runner.invoke(linbo_drivers.app, ["unassign", "lenovo-l14g5", "-y"])
+
+        assert result.exit_code == 0
+        assert "Remove driver profile" not in result.output
         assert FakeImageManager.assignments == {}
 
     def test_unassign_of_unassigned_profile_says_so(self, runner, drivers):
@@ -355,6 +486,23 @@ class TestAssign:
 
         assert result.exit_code == 0
         assert "was not assigned to an image." in result.output
+
+    @pytest.mark.parametrize("command", [["assign", "lenovo-l14g5", "win11", "-y"], ["unassign", "lenovo-l14g5", "-y"]])
+    @pytest.mark.parametrize("error", [
+        RuntimeError("Driver assignment publication failed for lenovo-l14g5 (disk full); rollback was incomplete: disk full"),
+        OSError(28, "No space left on device"),
+    ])
+    def test_failed_assignment_is_reported(self, runner, drivers, monkeypatch, command, error):
+        def fail(*args):
+            raise error
+
+        FakeImageManager.assignments = {"lenovo-l14g5": "win10"}
+        monkeypatch.setattr(FakeImageManager, "assign_driver_profile", fail)
+        monkeypatch.setattr(FakeImageManager, "unassign_driver_profile", fail)
+
+        result = runner.invoke(linbo_drivers.app, command)
+
+        assert_fails_cleanly(result, str(error))
 
 
 # --- delete -----------------------------------------------------------------
@@ -380,21 +528,48 @@ class TestDelete:
         assert result.exit_code == 1
         assert drivers.get_profile("hp-840") is not None
 
-    def test_assigned_profile_is_refused(self, runner, drivers):
+    def test_assigned_profile_is_refused_before_asking(self, runner, drivers):
+        drivers.create_profile("hp-840", "HP", "EliteBook 840")
+        FakeImageManager.assignments = {"hp-840": "win11"}
+
+        result = runner.invoke(linbo_drivers.app, ["delete", "hp-840"])
+
+        assert_fails_cleanly(result, "Driver profile hp-840 is assigned to image win11; unassign it before deleting.")
+        assert "Delete driver profile" not in result.output
+        assert drivers.get_profile("hp-840") is not None
+
+    def test_tools_still_refuse_an_assigned_profile(self, runner, drivers):
         drivers.create_profile("hp-840", "HP", "EliteBook 840")
         (drivers.base / "hp-840" / "image.conf").write_text("[image]\nname = win11\n")
 
         result = runner.invoke(linbo_drivers.app, ["delete", "hp-840", "--yes"])
 
-        assert result.exit_code == 1
-        assert "unassign it before deleting" in result.output
+        assert_fails_cleanly(result, "unassign it before deleting")
         assert drivers.get_profile("hp-840") is not None
 
-    def test_unknown_profile_fails(self, runner, drivers):
-        result = runner.invoke(linbo_drivers.app, ["delete", "missing", "--yes"])
+    @pytest.mark.parametrize("name, message", [
+        ("missing", "Driver profile missing not found."),
+        ("_hp", "Profile name must start with an alphanumeric character"),
+    ])
+    def test_unknown_or_invalid_profile_fails_before_asking(self, runner, drivers, name, message):
+        result = runner.invoke(linbo_drivers.app, ["delete", name])
 
-        assert result.exit_code == 1
-        assert "Driver profile missing not found." in result.output
+        assert_fails_cleanly(result, message)
+        assert "Delete driver profile" not in result.output
+
+    def test_failed_removal_is_reported(self, runner, drivers, monkeypatch):
+        import linuxmusterTools.linbo.drivers as drivers_module
+
+        def io_error(path):
+            raise OSError(5, "Input/output error", str(path))
+
+        drivers.create_profile("hp-840", "HP", "EliteBook 840")
+        monkeypatch.setattr(drivers_module.shutil, "rmtree", io_error)
+
+        result = runner.invoke(linbo_drivers.app, ["delete", "hp-840", "--yes"])
+
+        assert_fails_cleanly(result, "Input/output error")
+        assert drivers.get_profile("hp-840") is not None
 
 
 # --- real image groups --------------------------------------------------------
@@ -437,7 +612,8 @@ def test_profile_lifecycle_with_real_image_groups(runner, drivers, real_images):
     assert result.exit_code == 0, result.output
     assert 'linbo_driverpostsync "win11" "hp-840"' in dispatcher.read_text()
 
-    result = runner.invoke(linbo_drivers.app, ["assign", "hp-840", "win10"])
+    result = runner.invoke(linbo_drivers.app, ["assign", "hp-840", "win10"], input="y\n")
+    assert "Move it to image win10?" in result.output
     assert "assigned to image win10 (moved from win11)." in result.output
     assert 'linbo_driverpostsync "win10" "hp-840"' in (real_images / "win10" / "win10.driverpostsync").read_text()
     assert '"hp-840"' not in dispatcher.read_text()
@@ -451,7 +627,7 @@ def test_profile_lifecycle_with_real_image_groups(runner, drivers, real_images):
     assert result.exit_code == 1
     assert "unassign it before deleting" in result.output
 
-    result = runner.invoke(linbo_drivers.app, ["unassign", "hp-840"])
+    result = runner.invoke(linbo_drivers.app, ["unassign", "hp-840"], input="y\n")
     assert "Driver profile hp-840 removed from image win10." in result.output
     assert '"hp-840"' not in (real_images / "win10" / "win10.driverpostsync").read_text()
 
@@ -467,6 +643,17 @@ def test_unknown_image_with_real_image_groups_fails(runner, drivers, real_images
 
     assert result.exit_code == 1
     assert "LINBO image not found: win7" in result.output
+
+
+def test_unknown_image_with_real_image_groups_fails_before_asking(runner, drivers, real_images):
+    drivers.create_profile("hp-840", "HP", "840")
+    assert runner.invoke(linbo_drivers.app, ["assign", "hp-840", "win10"]).exit_code == 0
+
+    result = runner.invoke(linbo_drivers.app, ["assign", "hp-840", "win7"])
+
+    assert_fails_cleanly(result, "LINBO image not found: win7")
+    assert "Move it" not in result.output
+    assert 'linbo_driverpostsync "win10" "hp-840"' in (real_images / "win10" / "win10.driverpostsync").read_text()
 
 
 def test_assign_of_unknown_profile_with_real_image_groups_fails(runner, drivers, real_images):

@@ -58,17 +58,17 @@ The hardware inventory comes from the `<host>_hwinfo.gz` a client uploads to `/v
 | `show PROFILE` | One profile, its path, image and the hosts of the inventory it matches |
 | `status [HOST]` | What each client reported at its last sync of an image with driver profiles, and how the installation ended in Windows |
 | `create PROFILE` | Create a profile from `--from-host HOST`, or from `--vendor` and `--product`; asks before creating |
-| `match PROFILE --vendor V --product P` | Change the vendor and product a profile matches |
-| `assign PROFILE IMAGE` | Assign a profile to an image; clients get its drivers at their next sync |
-| `unassign PROFILE` | Remove a profile's image assignment |
+| `match PROFILE --vendor V --product P` | Change the vendor and product a profile matches; asks first if the profile is assigned to an image, showing how many clients match before and after |
+| `assign PROFILE IMAGE` | Assign a profile to an image; clients get its drivers at their next sync. Asks first if this moves the profile away from another image, whose clients lose the drivers at their next sync |
+| `unassign PROFILE` | Remove a profile's image assignment; asks first, as the clients of the image lose the drivers at their next sync |
 | `delete PROFILE` | Delete an unassigned profile with its driver files; asks before deleting |
 
 | Option | Description |
 |---|---|
-| `--school`, `-s` | `models`, `show`, `create`, `status`: school of the clients (default: `default-school`) |
+| `--school`, `-s` | `models`, `show`, `create`, `match`, `status`: school of the clients (default: `default-school`) |
 | `--from-host` | `create`: take vendor and product from this client's inventory; for Lenovo the machine type |
 | `--vendor`, `--product` | `create`: override or replace the values from `--from-host`; `match`: the new values |
-| `--yes`, `-y` | `create`, `delete`: do not ask for confirmation |
+| `--yes`, `-y` | `create`, `match`, `assign`, `unassign`, `delete`: do not ask for confirmation |
 
 ```
 lmncli linbo drivers models
