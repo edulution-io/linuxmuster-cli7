@@ -9,11 +9,13 @@ from linuxmusterTools.lmnfile import LMNFile
 from linuxmusterTools.linbo import LinboImageManager, list_workstations, last_sync_all
 from .state import state
 from .format import printf
+from . import linbo_drivers
 
 
 LINBO_PATH = '/srv/linbo'
 console = Console(emoji=False)
 app = typer.Typer(help="Manage linbo images and groups.")
+app.add_typer(linbo_drivers.app, name="drivers")
 
 @app.command(help="Display all available linbo groups.")
 def groups(school: Annotated[str, typer.Option("--school", "-s")] = 'default-school'):
