@@ -1,3 +1,13 @@
+linuxmuster-cli7 (1:7.4.14~edu) lmn74; urgency=medium
+
+  * New command group lmncli linbo drivers to manage Windows driver
+    profiles (models, profiles, show, create, match, assign, unassign,
+    delete, status). Changes that take drivers away ask first, --yes skips
+    the question.
+  * Depends on linuxmuster-tools7 (>= 1:7.4.22~edu).
+
+ -- Lukas Lukic-Spitznagel <lukas.spitznagel@netzint.de>  Mon, 14 Dec 2026 12:43:03 +0100
+
 linuxmuster-cli7 (1:7.4.13~edu) lmn74; urgency=medium
 
   * Merge upstream 7.4.13. Upstream notes:
